@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Generate the Android app from hell.config.json.
+
+Selected modules are copied in, the rest are dropped. Everything the build
+needs (manifest permissions, app name, accent, launcher icon) is derived from
+the config so the build stays deterministic.
+"""
+import base64
+import html
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ASSETS = os.path.join(ROOT, "app", "src", "main", "assets")
+MODDIR = os.path.join(ASSETS, "modules")
+RES = os.path.join(ROOT, "app", "src", "main", "res")
+MAIN = os.path.join(ROOT, "app", "src", "main")
+
+
+def die(msg):
+    print("ERROR: " + msg)
+    sys.exit(1)
+
+
+def custom_module_js(mid, title, custom):
+    """Screen for a module that was added by hand in the builder.
+
+    The library itself is not wired yet, so the screen shows what the module is
+    and links out to it. Real native wiring replaces this file.
+    """
+    custom = custom or {}
+    desc = custom.get("desc") or ""
+    link = custom.get("link") or ""
+    return """Hell.registerModule({
+  id: %s,
+  render: function (root, ctx) {
+    var card = Hell.el('div', 'card');
+    card.appendChild(Hell.el('h2', 'h2', %s));
+    if (%s) { card.appendChild(Hell.el('p', 'muted', %s)); }
+    var url = %s;
+    if (url) {
+      var b = Hell.el('button', 'btn', 'افتح صفحة المكتبة');
+      b.onclick = function () { ctx.native.openUrl(url); };
+      card.appendChild(b);
+    }
+    card.appendChild(Hell.el('p', 'muted', 'الموديول ده متسجل في الكتالوج. الشاشة دي جاهزة للتوصيل بكود المكتبة.'));
+    root.appendChild(card);
+  }
+});
+""" % (
+        json.dumps(mid),
+        json.dumps(title, ensure_ascii=False),
+        json.dumps(desc, ensure_ascii=False),
+        json.dumps(desc, ensure_ascii=False),
+        json.dumps(link),
+    )
+
+
+def main():
+    cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "hell.config.json")
+    if not os.path.exists(cfg_path):
+        die("missing config: " + cfg_path)
+    with open(cfg_path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    name = (cfg.get("appName") or "تطبيقي").strip()[:40]
+    accent = cfg.get("accent") or "#7C4DFF"
+    modules = cfg.get("modules") or []
+    if not modules:
+        die("no modules selected")
+
+    keep, perms, entries = [], set(), []
+    for m in modules:
+        mid = m["id"] if isinstance(m, dict) else m
+        title = (m.get("title") if isinstance(m, dict) else None) or mid
+        icon = (m.get("icon") if isinstance(m, dict) else None) or "\U0001F9E9"
+        custom = m.get("custom") if isinstance(m, dict) else None
+        js_path = os.path.join(MODDIR, mid + ".js")
+        meta = {}
+        meta_path = os.path.join(MODDIR, mid + ".json")
+        if os.path.exists(meta_path):
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        if not os.path.exists(js_path):
+            if not custom:
+                print("skip missing module: " + mid)
+                continue
+            with open(js_path, "w", encoding="utf-8") as fh:
+                fh.write(custom_module_js(mid, title, custom))
+            print("generated placeholder screen for custom module: " + mid)
+        extra_perms = m.get("permissions") if isinstance(m, dict) else None
+        for perm in list(meta.get("permissions", [])) + list(extra_perms or []):
+            perms.add(perm)
+        title = title or meta.get("title") or mid
+        entries.append({"id": mid, "title": title, "icon": icon})
+        keep.append(mid)
+
+    if not keep:
+        die("no valid modules in config")
+
+    for f in os.listdir(MODDIR):
+        base = f.rsplit(".", 1)[0]
+        if base not in keep:
+            os.remove(os.path.join(MODDIR, f))
+
+    config = {
+        "appName": name,
+        "accent": accent,
+        "modules": entries,
+        "settings": cfg.get("settings") or {},
+    }
+    with open(os.path.join(ASSETS, "config.js"), "w", encoding="utf-8") as fh:
+        fh.write("window.HELL_CONFIG = " + json.dumps(config, ensure_ascii=False) + ";\n")
+
+    tpl_path = os.path.join(ASSETS, "index.html.tpl")
+    with open(tpl_path, encoding="utf-8") as fh:
+        tpl = fh.read()
+    scripts = "\n".join('<script src="modules/%s.js"></script>' % mid for mid in keep)
+    out = (
+        tpl.replace("__APP_NAME__", html.escape(name))
+        .replace("__ACCENT__", accent)
+        .replace("__MODULE_SCRIPTS__", scripts)
+    )
+    with open(os.path.join(ASSETS, "index.html"), "w", encoding="utf-8") as fh:
+        fh.write(out)
+
+    with open(os.path.join(ROOT, "tools", "templates", "AndroidManifest.xml.tpl"), encoding="utf-8") as fh:
+        manifest_tpl = fh.read()
+    perm_lines = "\n".join(
+        '    <uses-permission android:name="%s" />' % p for p in sorted(perms)
+    )
+    with open(os.path.join(MAIN, "AndroidManifest.xml"), "w", encoding="utf-8") as fh:
+        fh.write(manifest_tpl.replace("__PERMISSIONS__", perm_lines))
+
+    with open(os.path.join(ROOT, "tools", "templates", "strings.xml.tpl"), encoding="utf-8") as fh:
+        strings_tpl = fh.read()
+    os.makedirs(os.path.join(RES, "values"), exist_ok=True)
+    with open(os.path.join(RES, "values", "strings.xml"), "w", encoding="utf-8") as fh:
+        fh.write(strings_tpl.replace("__APP_NAME__", html.escape(name)))
+
+    logo = cfg.get("logo")
+    if isinstance(logo, str) and logo.startswith("data:image"):
+        try:
+            raw = base64.b64decode(logo.split(",", 1)[1])
+            tmp = os.path.join(ROOT, ".logo_src")
+            with open(tmp, "wb") as fh:
+                fh.write(raw)
+            for folder, size in [
+                ("mipmap-mdpi", 48),
+                ("mipmap-hdpi", 72),
+                ("mipmap-xhdpi", 96),
+                ("mipmap-xxhdpi", 144),
+                ("mipmap-xxxhdpi", 192),
+            ]:
+                target_dir = os.path.join(RES, folder)
+                os.makedirs(target_dir, exist_ok=True)
+                subprocess.run(
+                    [
+                        "convert",
+                        tmp,
+                        "-resize",
+                        "%dx%d^" % (size, size),
+                        "-gravity",
+                        "center",
+                        "-extent",
+                        "%dx%d" % (size, size),
+                        os.path.join(target_dir, "ic_launcher.png"),
+                    ],
+                    check=False,
+                )
+            os.remove(tmp)
+            print("launcher icon generated from uploaded logo")
+        except Exception as exc:  # noqa: BLE001
+            print("logo generation skipped: %s" % exc)
+
+    print("generated app: %s | %d modules: %s" % (name, len(keep), ",".join(keep)))
+    print("permissions: %s" % (",".join(sorted(perms)) or "none"))
+
+
+main()
